@@ -1,0 +1,703 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=2.4cm]{geometry}
+\usepackage{amsmath,amssymb,bm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{siunitx}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+\usepackage{listings}
+\lstset{basicstyle=\ttfamily\small,columns=fullflexible,frame=single,framerule=0.3pt,rulecolor=\color{black!30},xleftmargin=4pt,xrightmargin=4pt}
+\captionsetup{font=small,labelfont=bf}
+\graphicspath{{../results/figures/}}
+\sisetup{per-mode=symbol}
+\input{key_numbers.tex}
+
+\newcommand{\Tr}{\operatorname{Tr}}
+\newcommand{\dd}{\mathrm{d}}
+
+\title{\textbf{Beam Dynamics and Optics Simulation\\in a FODO Accelerator Lattice}\\[0.4em]
+\large Technical report --- Project 05, computational accelerator physics}
+\author{}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+A Python framework for linear transverse beam dynamics in a periodic FODO lattice was
+written from first principles and applied to a \kn{T_MeV}\,MeV proton beam. The code
+contains thick-lens transfer matrices, matched Twiss-parameter propagation, Gaussian
+ensembles of $10^4$ particles, and three independent particle trackers: transfer-matrix
+tracking, adaptive integration of Hill's equation, and integration of the exact
+relativistic Lorentz-force equation. The ten-cell baseline lattice of the brief
+($L_q=\SI{0.2}{m}$, $L_d=\SI{0.5}{m}$, $|k|=\SI{1.2}{m^{-2}}$, i.e.\ $G=\kn{G_baseline}$\,T/m)
+is stable in both planes with $\mu=\kn{mu_x_deg}^\circ$ per cell, tune
+$Q_x=Q_y=\kn{Qx}$, and $\beta$ between \kn{beta_x_min} and \kn{beta_x_max}\,m. That is a
+weak-focusing working point. Root finding gives the stability limit at
+$|k|=\kn{k_c}\,\mathrm{m^{-2}}$ (thin-lens estimate \kn{k_c_thin}) and the
+$90^\circ$ working point at $|k|=\kn{k_90}\,\mathrm{m^{-2}}$. At fixed gradient the
+lattice becomes unstable below \kn{T_c}\,MeV. In the weak-focusing regime the beam size
+at fixed normalised emittance hardly depends on energy, because the growth of $\beta$
+cancels adiabatic damping. The rms emittance is conserved to $\kn{emit_dev_matrix}$
+with the matrix solver and $\kn{emit_dev_hill}$ with the ODE solver. The exact Lorentz
+solver departs from linear optics by a relative amount that scales as amplitude
+squared (fitted exponent \kn{nonlinear_slope_relative}); this measures the paraxial
+error directly. A mismatched beam with \SI{0.5}{\percent} momentum spread filaments to
+$\epsilon/\epsilon_0=\kn{filament_final_ratio}$, matching the predicted
+$B_\text{mag}=\kn{bmag_mismatch}$. 55 automated tests check the implementation. A
+benchmark script for OCELOT is included, but it has not been run (Sec.~\ref{sec:ocelot}).
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+%======================================================================
+\section{Introduction}
+%======================================================================
+Every modern accelerator, whether a linac, a synchrotron or a storage ring, keeps its
+beam inside the vacuum chamber with magnetic quadrupoles. A quadrupole focuses in one
+transverse plane and defocuses in the other, so a single lens cannot confine a beam.
+Alternating-gradient (strong) focusing~\cite{courant} solves this: a sequence of
+focusing and defocusing lenses gives net focusing in both planes, because particles
+are on average farther from the axis in the focusing lenses than in the defocusing
+ones. The simplest periodic arrangement is the FODO cell. It consists of a focusing
+quadrupole (F), a drift (O), a defocusing quadrupole (D) and a second drift.
+
+This project asks:
+
+\begin{quote}\itshape
+How do accelerator lattice parameters, magnetic focusing strengths and beam properties
+influence the stability, transverse confinement and phase-space evolution of a
+charged-particle beam in a periodic FODO lattice?
+\end{quote}
+
+The work moves through three levels of description. Each one is validated before the
+next is built:
+(i) single-particle dynamics,
+(ii) beam optics (Twiss functions and envelope), and
+(iii) ensemble dynamics (emittance and phase-space distribution).
+All physics is implemented directly with NumPy and SciPy. No accelerator code is used
+as a solver. As the brief asks, both transfer-matrix tracking and numerical
+integration are used, so each result is reached by independent routes.
+
+%======================================================================
+\section{Theoretical framework}\label{sec:theory}
+%======================================================================
+\subsection{Lorentz force and Hill's equation}
+A particle of charge $q$ and momentum $\mathbf p$ in a static magnetic field obeys
+$\dd\mathbf p/\dd t = q\,\mathbf v\times\mathbf B$. The field does no work, so $|\mathbf p|$
+is constant. With the longitudinal coordinate $s$ as independent variable
+($\dd s = v_z\dd t$, $\mathbf v\parallel\mathbf p$), the equations become
+\begin{equation}
+\frac{\dd\mathbf p}{\dd s} = \frac{q}{p_z}\,\mathbf p\times\mathbf B,\qquad
+x'\equiv\frac{\dd x}{\dd s} = \frac{p_x}{p_z},\qquad y' = \frac{p_y}{p_z}.
+\label{eq:lorentz}
+\end{equation}
+Eq.~\eqref{eq:lorentz} is exact. An ideal quadrupole of gradient $G$ has
+$\mathbf B = G\,(y,x,0)$, which is free of divergence and curl. It gives
+$\dd p_x/\dd s = -qGx$ and $\dd p_y/\dd s = +qGy$; these relations are exact because
+$p_z$ cancels. The only approximation in linear optics is the paraxial one,
+$p_z\simeq p_0$, which gives $x'\simeq p_x/p_0$ and hence
+\begin{equation}
+x''+K_x(s)\,x = 0,\qquad y''+K_y(s)\,y=0,\qquad K_x=-K_y=k=\frac{qG}{p_0}=\frac{G}{B\rho}.
+\label{eq:hill}
+\end{equation}
+These are Hill's equations with piecewise-constant coefficients. Here $B\rho=p_0/q$ is
+the magnetic rigidity. The neglected term is
+$x'=(p_x/p_0)[1+\tfrac12(x'^2+y'^2)+\dots]$, which is third order in amplitude. A
+particle with momentum $p_0(1+\delta)$ sees $k/(1+\delta)$.
+
+\subsection{Transfer matrices}
+For constant $K$ over a length $L$ the solution is linear in the initial conditions,
+$(u,u')^T_\text{out}=M\,(u,u')^T_\text{in}$. With $\phi=\sqrt{|K|}L$:
+\begin{equation}
+M_D=\begin{pmatrix}1&L\\0&1\end{pmatrix},\quad
+M_F=\begin{pmatrix}\cos\phi&\frac{\sin\phi}{\sqrt k}\\-\sqrt k\sin\phi&\cos\phi\end{pmatrix},\quad
+M_{D}^{(q)}=\begin{pmatrix}\cosh\phi&\frac{\sinh\phi}{\sqrt k}\\\sqrt k\sinh\phi&\cosh\phi\end{pmatrix}.
+\label{eq:matrices}
+\end{equation}
+The columns are the cosine-like and sine-like solutions. Their Wronskian is constant
+and equal to one, so $\det M = 1$ exactly. In two dimensions this is the symplectic
+condition $M^TJM=J$. In the limit $L\to0$ at fixed $kL=1/f$, $M_F$ becomes the thin lens
+$\left(\begin{smallmatrix}1&0\\-1/f&1\end{smallmatrix}\right)$. For elements traversed
+in the order $E_1,\dots,E_n$ the total map is $M=M_n\cdots M_1$. The FODO cell of the
+brief is therefore
+\begin{equation}
+M_\text{cell}=M_{O_2}\,M_{QD}\,M_{O_1}\,M_{QF}.
+\end{equation}
+
+\subsection{Stability, phase advance and tune}
+Because $\det M=1$, the eigenvalues satisfy $\lambda^2-\Tr(M)\lambda+1=0$. When
+$|\Tr M|<2$ they are $e^{\pm i\mu}$ and the motion over many periods stays bounded.
+When $|\Tr M|>2$ one eigenvalue has $|\lambda|>1$ and the motion grows exponentially.
+The phase advance per cell is defined by
+\begin{equation}
+\cos\mu=\tfrac12\Tr M_\text{cell},
+\end{equation}
+and the tune of $N$ cells is $Q=N\mu/2\pi$. The trace is unchanged by cyclic
+permutation of the factors, so $\mu$ does not depend on where the period starts. For
+thin lenses with $f_F=f_D=f$ and drifts $d_1,d_2$ measured between lens centres,
+\begin{equation}
+\Tr M = 2-\frac{d_1d_2}{f^2},\qquad
+\text{and for }d_1=d_2=L_c/2:\quad \sin\frac\mu2=\frac{L_c}{4f}.
+\label{eq:thin}
+\end{equation}
+In this approximation stability requires $f>L_c/4$, and the extremal beta functions
+are $\hat\beta,\check\beta = L_c(1\pm\sin\frac\mu2)/\sin\mu$.
+
+\subsection{Twiss parameters and the Courant--Snyder invariant}
+A stable unimodular matrix can be written as
+$M = I\cos\mu + \left(\begin{smallmatrix}\alpha&\beta\\-\gamma&-\alpha\end{smallmatrix}\right)\sin\mu$
+with $\beta\gamma-\alpha^2=1$. The periodic (matched) solution is therefore
+\begin{equation}
+\beta=\frac{M_{12}}{\sin\mu},\qquad\alpha=\frac{M_{11}-M_{22}}{2\sin\mu},\qquad\gamma=\frac{1+\alpha^2}{\beta}.
+\label{eq:twiss}
+\end{equation}
+The branch $\mu\in(0,\pi)$ or $(\pi,2\pi)$ is fixed by requiring $\beta>0$. Each
+particle moves as $u=\sqrt{2J\beta}\cos(\psi+\psi_0)$ with $\psi'=1/\beta$ and conserves
+$2J=\gamma u^2+2\alpha uu'+\beta u'^2$. Twiss parameters are propagated through the
+beam matrix,
+\begin{equation}
+\Sigma=\epsilon\begin{pmatrix}\beta&-\alpha\\-\alpha&\gamma\end{pmatrix},\qquad
+\Sigma_\text{out}=M\Sigma_\text{in}M^T,\qquad
+\Delta\psi=\arctan\frac{M_{12}}{\beta_0M_{11}-\alpha_0M_{12}}.
+\end{equation}
+
+\subsection{Emittance}
+For an ensemble, $\epsilon_\text{rms}=\sqrt{\langle u^2\rangle\langle u'^2\rangle-\langle uu'\rangle^2}=\sqrt{\det\Sigma}$,
+computed from centred moments. Since $\det(M\Sigma M^T)=\det\Sigma$, the rms emittance
+of any beam, matched or not, is an exact invariant of a linear symplectic uncoupled
+map. Two effects in this project break that invariance in different ways:
+\begin{itemize}
+\item \emph{Nonlinearity.} The exact Lorentz map is symplectic in the canonical
+variables $(x,p_x)$ but not linear in $(x,x')$. The rms emittance in $(x,x')$ therefore
+varies slightly.
+\item \emph{Chromatic filamentation.} Particles of different momentum have different
+maps, so the beam as a whole is not described by one map. A mismatched beam with
+Twiss $(\beta_1,\alpha_1)$ in a lattice with $(\beta_0,\alpha_0)$ grows to
+$\epsilon_\infty = B_\text{mag}\epsilon$, where
+$B_\text{mag}=\tfrac12(\beta_0\gamma_1-2\alpha_0\alpha_1+\gamma_0\beta_1)$~\cite{sands}.
+\end{itemize}
+The natural chromaticity is $\xi=\dd Q/\dd\delta=-\frac1{4\pi}\oint\beta K\,\dd s$.
+For a Gaussian beam $J/\epsilon\sim\chi^2_2$, so a fraction $1-e^{-n^2/2}$ of particles
+lies inside the $n\sigma$ ellipse. The normalised emittance
+$\epsilon_n=\beta_r\gamma_r\epsilon$ is invariant under acceleration.
+
+%======================================================================
+\section{Numerical methodology}\label{sec:methods}
+%======================================================================
+\subsection{Software architecture}
+The package follows the five-module architecture of the brief (Table~\ref{tab:modules}).
+Quadrupoles carry a signed strength $k$, with $k>0$ focusing horizontally. Both planes
+are then handled by one function \texttt{quad\_matrix(K, L)}, which is called with
+$K_x=k$ and $K_y=-k$.
+
+\begin{table}[htbp]\centering\small
+\begin{tabular}{@{}ll@{}}\toprule
+module & content\\\midrule
+\texttt{beam.py} & kinematics: $\gamma$, $\beta_r$, $pc$, $B\rho$, $k\leftrightarrow G$, $\epsilon_n\leftrightarrow\epsilon$\\
+\texttt{elements.py}, \texttt{lattice.py} & \texttt{Drift}, \texttt{Quadrupole}, \texttt{FODOLattice} (built from $k$ or from $G$)\\
+\texttt{transfer\_matrices.py} & Eq.~\eqref{eq:matrices}, products, stability, phase advance\\
+\texttt{particle\_tracking.py} & three trackers (Sec.~\ref{sec:solvers})\\
+\texttt{twiss\_parameters.py} & Eq.~\eqref{eq:twiss}, $\Sigma$ propagation, phase, tune, $B_\text{mag}$\\
+\texttt{beam\_distribution.py}, \texttt{emittance.py} & matched Gaussian sampling, emittance diagnostics\\
+\texttt{analysis.py} & scans, Brent root finding, necktie map, chromaticity\\\bottomrule
+\end{tabular}
+\caption{Source modules (\texttt{src/}).}\label{tab:modules}
+\end{table}
+
+\subsection{Three independent trackers}\label{sec:solvers}
+\begin{enumerate}
+\item \textbf{Transfer matrices} apply $X_{n+1}=M_nX_n$ element by element. Each slice
+map is exact, so subdividing elements changes only the output resolution. For
+chromatic tracking every particle gets its own vectorised matrix with $K/(1+\delta)$.
+\item \textbf{Hill ODE.} Eq.~\eqref{eq:hill} is integrated with SciPy's DOP853, an
+explicit Runge--Kutta method of order 8, at \texttt{rtol}$=10^{-11}$. $K(s)$ is
+discontinuous at the hard magnet edges, so each element is a separate initial-value
+problem; integrating across a discontinuity would lower the effective order. This
+solver uses none of the matrix code.
+\item \textbf{Exact Lorentz force.} Eq.~\eqref{eq:lorentz} is integrated with DOP853,
+with momenta scaled by $p_0$. The field is computed from the physical gradient
+$G=kB\rho/\operatorname{sign}q$ and the SI charge and momentum. Neither the paraxial
+nor the linear approximation is made. Conservation of $|\mathbf p|$ is a built-in
+diagnostic; the largest relative violation observed was \kn{lorentz_dp_err}.
+\end{enumerate}
+
+\subsection{Beam initialisation and root finding}
+Matched Gaussian beams are sampled as $\mathbf X=L\mathbf Z$, where $LL^T=\Sigma$ is the
+Cholesky factor and $\mathbf Z$ is standard normal. A seeded generator makes every run
+reproducible. Where sampling noise would hide the effect under study (filamentation),
+the sample is first whitened so that its covariance equals $\Sigma$ exactly. The
+stability limit $k_c$, the energy threshold $T_c$ and the strength for a given $\mu$
+are found with Brent's method after a coarse bracketing scan.
+
+\subsection{Reproducibility}
+\texttt{python simulations/run\_all.py} regenerates all figures, all CSV files, and the
+file \texttt{key\_numbers.tex}, through which this report quotes every computed number.
+No number in the text was typed by hand. The full pipeline takes about
+\SI{35}{s}, and \texttt{pytest} takes about \SI{2}{s}.
+
+%======================================================================
+\section{Lattice construction}\label{sec:lattice}
+%======================================================================
+The parameters of the brief are used unchanged (Table~\ref{tab:params}). For
+\kn{T_MeV}\,MeV protons, $\gamma=\kn{gamma_rel}$, $\beta_r=\kn{beta_rel}$,
+$pc=\kn{pc_MeV}$\,MeV and $B\rho=\kn{Brho}$\,T\,m. The strength
+$k=\SI{1.2}{m^{-2}}$ therefore corresponds to a modest gradient of
+$G=\kn{G_baseline}$\,T/m. The thin-lens focal length is $f=1/(kL_q)=\kn{f_thin}$\,m,
+about three cell lengths, so this is a weak-focusing lattice.
+
+\begin{table}[htbp]\centering\small
+\begin{tabular}{@{}lr@{\qquad}lr@{}}\toprule
+cells & 10 & cell length $L_c$ & \kn{cell_length}\,m\\
+$L_{QF}=L_{QD}$ & \SI{0.20}{m} & total length & \kn{total_length}\,m\\
+drifts $d_1=d_2$ & \SI{0.50}{m} & $|k_F|=|k_D|$ & \SI{1.2}{m^{-2}}\\
+particle & proton, \kn{T_MeV}\,MeV & gradient $G$ & \kn{G_baseline}\,T/m\\
+$\epsilon_{n,\text{rms}}$ & \SI{1}{mm\,mrad} & $\epsilon_\text{rms}$ (geometric) & $\kn{eps_geo}$\,m\,rad\\\bottomrule
+\end{tabular}
+\caption{Baseline configuration.}\label{tab:params}
+\end{table}
+
+\begin{figure}[htbp]\centering
+\includegraphics[width=0.92\textwidth]{fig01_lattice.pdf}
+\caption{Lattice layout. Top: QF (up) and QD (down) magnets. Bottom: piecewise-constant
+Hill coefficients $K_x(s)$ and $K_y(s)=-K_x(s)$.}\label{fig:lattice}
+\end{figure}
+
+The one-cell horizontal matrix, with the period starting at the entrance of QF, is
+\begin{equation}
+M_\text{cell,x}=\begin{pmatrix}\kn{M11}&\kn{M12}\,\mathrm{m}\\\kn{M21}\,\mathrm{m^{-1}}&\kn{M22}\end{pmatrix}.
+\end{equation}
+Its determinant differs from 1 by $\kn{det_err_x}$, i.e.\ machine precision, and the
+4$\times$4 map of the full lattice satisfies $\|M^TJM-J\|=\kn{symplectic_err_total}$.
+Since $\Tr M_x=\Tr M_y=\kn{trace_x}<2$, the lattice is stable in both planes. The two
+planes have equal traces because the vertical cell (D--O--F--O) is a cyclic
+permutation of the horizontal one, and the trace is invariant under cyclic
+permutation. Reversing the order of multiplication gives a different matrix with the
+same trace; this is checked in the test suite.
+
+%======================================================================
+\section{Results: baseline lattice}\label{sec:results}
+%======================================================================
+\subsection{Single-particle trajectories}
+Fig.~\ref{fig:traj} shows four particles with $x_0=y_0=0.1$--\SI{2}{mm}. With zero
+initial angle, all horizontal trajectories pass through zero at the same $s$. This is
+expected for linear motion: the trajectories are scaled copies of one cosine-like
+solution. A finite initial angle adds the sine-like solution and moves the crossing
+point. The phase advance is only \kn{mu_x_deg}$^\circ$ per cell, so the ten cells
+cover less than a quarter of a betatron oscillation ($Q=\kn{Qx}$). The small kinks are
+the individual quadrupole kicks.
+
+\begin{figure}[htbp]\centering
+\includegraphics[width=0.92\textwidth]{fig02_trajectories.pdf}
+\caption{Horizontal (top) and vertical (bottom) trajectories for four initial
+amplitudes, without (left) and with (right) a \SI{0.1}{mrad} initial angle. Shaded
+bands mark QF (blue) and QD (red).}\label{fig:traj}
+\end{figure}
+
+Fig.~\ref{fig:ps1} (left) follows the same particles continuously over one full
+betatron period of 42 cells. The path in $(x,x')$ is made of horizontal segments
+(drifts, where $x'$ is constant) and nearly vertical segments (quadrupole kicks). The
+right panel samples the motion once per cell over 300 cells. Each particle's points
+lie on its Courant--Snyder ellipse, and $J$ is conserved to a relative
+$\kn{cs_invariant_rel_err}$.
+
+\begin{figure}[htbp]\centering
+\includegraphics[width=0.92\textwidth]{fig03_phase_space_single.pdf}
+\caption{Single-particle phase space. Left: continuous path over one betatron period.
+Right: Poincaré section at the entrance of QF, with the analytic Courant--Snyder
+ellipses (grey).}\label{fig:ps1}
+\end{figure}
+
+\subsection{Twiss functions, phase advance and tune}
+Eq.~\eqref{eq:twiss} gives the matched parameters at the entrance of QF:
+$\beta_x=\kn{beta_x0}$\,m and $\alpha_x=\kn{alpha_x0}$. This is not a symmetry point.
+At the centre of QF (the \texttt{symmetric=True} option) $\alpha=0$ and
+$\beta=\hat\beta=\kn{beta_sym_QF}$\,m. Fig.~\ref{fig:twiss} shows the propagated
+functions. $\beta_x$ peaks in QF and $\beta_y$ in QD, which is the defining property
+of alternating-gradient focusing: the beam is wide where it is focused and narrow
+where it is defocused. The beta modulation is small,
+$\hat\beta/\check\beta=\kn{beta_x_max}/\kn{beta_x_min}$, as expected for weak focusing.
+For comparison, thin-lens theory (Eq.~\ref{eq:thin}) gives $\beta\approx2f$ for
+$\mu\ll1$. The accumulated phase grows linearly at the average rate $1/\langle\beta\rangle$.
+It reaches $2\pi Q$ at the exit, consistent with $Q=N\mu/2\pi$ to $10^{-12}$ (test
+suite). The natural chromaticity per cell is $\xi_x=\kn{xi_x}$ from an exact finite
+difference and $\kn{xi_x_pert}$ from $-\frac1{4\pi}\oint\beta K$. For small $\mu$ the
+ratio $\xi/Q_\text{cell}\to-1$.
+
+\begin{figure}[htbp]\centering
+\includegraphics[width=0.88\textwidth]{fig04_twiss.pdf}
+\caption{Matched Twiss functions $\beta$ and $\alpha$, and betatron phase $\psi/2\pi$,
+in both planes.}\label{fig:twiss}
+\end{figure}
+
+\subsection{Beam envelope and phase-space distribution}
+A matched Gaussian beam of $N=\kn{N_particles}$ particles with
+$\epsilon_{n,\text{rms}}=\SI{1}{mm\,mrad}$ was tracked through the lattice
+(Fig.~\ref{fig:env}). The rms size from the ensemble agrees with
+$\sigma=\sqrt{\epsilon\beta}$ to within \kn{envelope_ensemble_max_rel_dev}. That is the
+expected sampling error, $\sim(2N)^{-1/2}$. The rms size varies only between
+\kn{sigma_x_min_mm} and \kn{sigma_x_max_mm}\,mm. Fig.~\ref{fig:ps} shows that the
+distribution rotates and shears while staying on the matched ellipse family. Inside
+the $1\sigma$ ellipse lie 38--\SI{40}{\percent} of the particles, against the
+theoretical $1-e^{-1/2}=\SI{39.3}{\percent}$.
+
+\begin{figure}[htbp]\centering
+\includegraphics[width=0.92\textwidth]{fig05_envelope.pdf}
+\caption{Beam envelope: Twiss prediction (lines), $3\sigma$ band, and ensemble rms
+values (circles). $\sigma_y$ is plotted as negative.}\label{fig:env}
+\end{figure}
+
+\begin{figure}[htbp]\centering
+\includegraphics[width=0.95\textwidth]{fig06_phase_space_beam.pdf}
+\caption{Phase-space density of the ensemble at three locations, with the 1$\sigma$
+and 2$\sigma$ Courant--Snyder ellipses computed from the local Twiss
+parameters.}\label{fig:ps}
+\end{figure}
+
+\subsection{Emittance conservation}
+Fig.~\ref{fig:emit} shows the relative change of rms emittance along the lattice for
+the same $10^4$-particle beam and all three trackers:
+\begin{itemize}
+\item \emph{Matrix tracking}: largest deviation $\kn{emit_dev_matrix}$, i.e.\
+floating-point round-off. This is exact conservation, as expected from
+$\det(M\Sigma M^T)=\det\Sigma$.
+\item \emph{Hill ODE}: $\kn{emit_dev_hill}$, set by the integrator tolerance.
+\item \emph{Exact Lorentz force}: $\kn{emit_dev_lorentz}$. This deviation is physical.
+It appears inside the quadrupoles and partly reverses in the drifts, because the
+exact map is not linear in $(x,x')$. Its size, of order $\langle x'^2\rangle\sim10^{-7}$,
+matches the kinematic correction in Sec.~\ref{sec:theory}.
+\end{itemize}
+
+\begin{figure}[htbp]\centering
+\includegraphics[width=0.92\textwidth]{fig07_emittance.pdf}
+\caption{Relative rms-emittance change along the lattice for the three solvers. The
+dotted line marks double-precision machine epsilon.}\label{fig:emit}
+\end{figure}
+
+\subsection{Mismatch and chromatic filamentation}
+Matched transport hides any problem with emittance preservation, so a more demanding
+case was run. A beam injected with $\beta=2\beta_m$ at the centre of QF
+($B_\text{mag}=\kn{bmag_mismatch}$) was tracked for \kn{filament_cells} cells, with and
+without a \SI{0.5}{\percent} rms momentum spread (Fig.~\ref{fig:fil}). The results:
+\begin{itemize}
+\item Without momentum spread, the beam size beats at twice the betatron frequency
+indefinitely. The emittance is constant to $\kn{filament_nochrom_max_dev}$: the
+mismatch is a coherent, reversible distortion.
+\item With momentum spread, chromaticity spreads the particles' phase advances. The
+beating decoheres, and the emittance grows to $\kn{filament_final_ratio}\,\epsilon_0$,
+which is $B_\text{mag}$ to four digits. This is the irreversible, coarse-grained growth
+predicted by theory.
+\item A matched beam with the same momentum spread grows only to
+\kn{filament_matched_chrom_final}, a second-order effect of chromatic beta-beating.
+\end{itemize}
+The practical lesson for accelerator design is that matching matters because any
+momentum spread turns a mismatch into permanent emittance growth.
+
+\begin{figure}[htbp]\centering
+\includegraphics[width=0.92\textwidth]{fig09_filamentation.pdf}
+\caption{Filamentation over \kn{filament_cells} cells. Left: rms emittance. The
+mismatched beam with momentum spread saturates at $B_\text{mag}$, and the other cases
+stay at 1. Right: beam-size beating, with decoherence when $\delta\neq0$.}\label{fig:fil}
+\end{figure}
+
+%======================================================================
+\section{Parameter studies}\label{sec:studies}
+%======================================================================
+\subsection{Study A: magnetic focusing strength}
+$|k_F|=|k_D|$ was varied from 0.05 to \SI{18}{m^{-2}} (Fig.~\ref{fig:kscan}).
+\begin{itemize}
+\item \textbf{Stability.} The half trace falls monotonically and reaches $-1$, where
+$\mu=180^\circ$, at $k_c=\kn{k_c}\,\mathrm{m^{-2}}$ (Brent root, $G_c=\kn{G_c}$\,T/m).
+The thin-lens estimate $k_c=4/(L_cL_q)=\kn{k_c_thin}$ is \SI{10}{\percent} too low.
+At $f\approx L_c/4\approx\SI{0.35}{m}\approx2L_q$ the lenses are no longer thin.
+\item \textbf{Phase advance.} The thin-lens formula overestimates $\mu$ at every $k$.
+The common $90^\circ$ working point needs $k_{90}=\kn{k_90}\,\mathrm{m^{-2}}$
+($G=\kn{G_90}$\,T/m), and $60^\circ$ needs $k=\kn{k_60}$.
+\item \textbf{Beta and envelope.} $\hat\beta$ diverges at both ends of the stable
+range. At weak focusing $\beta\sim2f\to\infty$; near the limit $\sin\mu\to0$. In
+between it has a broad minimum of $\hat\beta\approx\kn{beta_max_best}$\,m near
+$\mu\approx78^\circ$. This reproduces the classic result that a FODO channel is
+smallest for $\mu\approx76^\circ$ (thin-lens value). At $90^\circ$,
+$\hat\beta=\kn{beta_max_90}$\,m and $\hat\sigma=\kn{sigma_max_90_mm}$\,mm, half the
+baseline size.
+\end{itemize}
+The baseline ($\mu=\kn{mu_x_deg}^\circ$) therefore sits well inside the stable region
+but far from the optimum. Raising the gradient to the $90^\circ$ value of \kn{G_90}\,T/m would
+roughly halve the beam size.
+
+\begin{figure}[htbp]\centering
+\includegraphics[width=0.95\textwidth]{fig10_focusing_sweep.pdf}
+\caption{Study A. (a) Half traces with the stable band shaded. (b) Phase advance,
+thick lens vs thin-lens formula. (c) Beta extrema. (d) Beam-size extrema at
+$\epsilon_n=\SI{1}{mm\,mrad}$. Red dashed line: $k_c$. Dash-dot line: baseline.}\label{fig:kscan}
+\end{figure}
+
+Fig.~\ref{fig:necktie} lets $k_F$ and $k_D$ vary independently. The stable region in
+both planes is the classic ``necktie''. It fills \SI{23}{\percent} of the
+$[0,20]^2\,\mathrm{m^{-4}}$ square and narrows towards the origin. The baseline lies
+inside this narrow tip, so a small imbalance between F and D strengths can
+destabilise one plane. Lines of constant $\mu_x$ run nearly parallel to the $k_D$
+axis, and lines of constant $\mu_y$ nearly parallel to the $k_F$ axis. Each plane's
+tune is therefore controlled mainly by the quadrupole that focuses in that plane,
+which is the basis of two-family tune control.
+
+\begin{figure}[htbp]\centering
+\includegraphics[width=0.55\textwidth]{fig11_necktie.pdf}
+\caption{Stability diagram in $(k_F,|k_D|)$ with contours of $\mu_x$ (solid) and
+$\mu_y$ (dashed). Star: baseline.}\label{fig:necktie}
+\end{figure}
+
+\subsection{Study B: beam energy}
+The gradient was fixed at $G=\kn{G_fixed}$\,T/m and the kinetic energy varied from 0.3
+to $10^4$\,MeV (Fig.~\ref{fig:energy}). Since $k=G/B\rho\propto1/p$, the results are:
+\begin{itemize}
+\item \textbf{Low energy} over-focuses the lattice. $\mu$ reaches $90^\circ$ at
+$T=\kn{T_90}$\,MeV, and below $T_c=\kn{T_c}$\,MeV (root found by Brent's method) the
+lattice is unstable.
+\item \textbf{High energy} weakens the focusing: $\mu=\kn{mu_at_1GeV}^\circ$ at
+\SI{1}{GeV}, and $\beta$ grows roughly as $p$.
+\item \textbf{Beam size.} At a fixed geometric emittance, $\hat\sigma\propto\sqrt{\hat\beta}$
+grows with energy (dashed curve). At a fixed normalised emittance, the more realistic
+case, $\epsilon\propto1/p$ (adiabatic damping), and in the weak-focusing limit
+$\beta\simeq2f\propto p$. The product $\epsilon\beta$, and hence the beam size, is then
+nearly independent of energy: $\hat\sigma=\kn{sigma_x_max_mm}$\,mm at 100\,MeV and
+\kn{sigma_at_1GeV}\,mm at 1\,GeV.
+\end{itemize}
+To check the derivation $k=qG/p_0$ itself, the exact Lorentz tracker, which is driven
+by $G$ and the SI momentum, was compared with matrix tracking at 5, 20, 100 and
+1000\,MeV. The two agree to a relative $\kn{energy_lorentz_max_rel_dev}$ at small
+amplitude.
+
+\begin{figure}[htbp]\centering
+\includegraphics[width=0.95\textwidth]{fig12_energy_sweep.pdf}
+\caption{Study B, at fixed gradient. (a) $k(T)$ against $k_c$. (b) Phase advance.
+(c) Beta extrema. (d) Maximum beam size at fixed normalised emittance (solid) and at
+fixed geometric emittance (dashed). The red band marks the unstable region; the
+dash-dot line marks 100\,MeV.}\label{fig:energy}
+\end{figure}
+
+\subsection{Study C: lattice geometry}
+For this study the strength was set to the $90^\circ$ point, $k=\kn{k90_geom}$, so that
+geometric effects are clearly visible (Fig.~\ref{fig:geom}).
+\begin{itemize}
+\item \textbf{Quadrupole length at fixed $k$} (more integrated strength): $\mu$ rises
+steeply, and the lattice becomes unstable just above $L_q\approx\SI{0.26}{m}$.
+\item \textbf{Quadrupole length at fixed $kL$}: in the thin-lens picture nothing would
+change. Here $\mu$ still changes by \kn{geomB_mu_spread}$^\circ$ over
+$L_q=0.02$--\SI{0.4}{m}. This is a pure thick-lens effect, and it shows why thick-lens
+matrices are needed at strong focusing.
+\item \textbf{Drift and cell length}: at $k_{90}$, lengthening the drifts increases the
+focusing per cell until the lattice becomes unstable at $L_c\approx\kn{geomC_stability_cell_length}$\,m.
+At the baseline $k=1.2$, $\hat\beta\approx2f$ hardly depends on $L_c$, a property of
+the weak-focusing limit.
+\item \textbf{F--D spacing asymmetry} $r=d_1/(d_1+d_2)$ at fixed cell length: the half
+trace is smallest, i.e.\ the focusing strongest ($\mu=\kn{geomD_mu_r05}^\circ$), for
+symmetric spacing. It drops to $\mu=\kn{geomD_mu_r02}^\circ$ at $r=0.2$. The thin-lens
+formula $1-d_1d_2/2f^2$ reproduces this parabolic shape. Its offset reflects
+thick-lens corrections of order $L_q/f\approx0.5$.
+\end{itemize}
+
+\begin{figure}[htbp]\centering
+\includegraphics[width=0.95\textwidth]{fig13_lattice_sweep.pdf}
+\caption{Study C. (a, b) Quadrupole length at fixed $k$ and at fixed $kL$. (c) Cell
+length via the drift length. (d) Spacing asymmetry, thick-lens result vs thin-lens
+formula.}\label{fig:geom}
+\end{figure}
+
+\subsection{Study D: initial emittance}
+Six beams with $\epsilon_n=0.25$--\SI{8}{mm\,mrad} were tracked (Fig.~\ref{fig:emitscan}).
+A fit of $\hat\sigma\propto\epsilon^{p}$ gives $p=\kn{emit_sweep_slope}$, compared with
+$\tfrac12$ in theory. The Twiss $\beta$ reconstructed from each beam's second moments
+agrees with the lattice $\beta$ within the sampling noise $\sqrt{2/N}$ (spread
+\kn{emit_sweep_beta_spread}). The tune is identical for every beam. This confirms the
+distinction drawn in the brief: emittance sets the beam size, while the lattice alone
+sets stability and optics.
+
+\begin{figure}[htbp]\centering
+\includegraphics[width=0.95\textwidth]{fig14_emittance_sweep.pdf}
+\caption{Study D. (a) Envelopes for six emittances. (b) Maximum size against emittance.
+(c) $\beta$ inferred from each beam vs the lattice value.}\label{fig:emitscan}
+\end{figure}
+
+%======================================================================
+\section{Validation}\label{sec:validation}
+%======================================================================
+\subsection{Analytic checks and symplecticity}
+Table~\ref{tab:tests} summarises the automated suite (\texttt{pytest}, 55 passing
+tests). Each analytic limit was tested against a known coefficient, not just for
+qualitative agreement. One example is the thin-lens limit. The leading deviation of
+$M_F$ from a thin lens placed between two half drifts is in $M_{21}$, equal to
+$(kL)^2L/6$, and the code reproduces this coefficient.
+
+\begin{table}[htbp]\centering\small
+\begin{tabular}{@{}lr@{}}\toprule
+check & achieved\\\midrule
+drift$\circ$drift $=$ drift; quad halves compose to the full quad & $<10^{-13}$\\
+$k\to0$ gives a drift; thin-lens limit coefficient $(kL)^2L/6$ & within 5\,\%\\
+matrix columns solve $u''=-Ku$ (finite differences) & $10^{-5}$\\
+thick $\to$ thin FODO: $\mu$, $\hat\beta$, $\check\beta$ & $<10^{-4}$\\
+$\det M=1$, $M^TJM=J$ (elements, 50 random lattices, 4$\times$4) & $<10^{-11}$\\
+rms emittance invariant, matched and mismatched & $<10^{-11}$\\
+$\beta\gamma-\alpha^2=1$, periodicity, tune $=$ accumulated phase & $10^{-12}$\\
+$\Sigma$ propagation $=$ ensemble covariance & $10^{-10}$\\
+CS invariant over 500 cells & $10^{-11}$\\
+matrix vs Hill ODE & $10^{-9}$\\
+matrix vs Lorentz; nonlinear deviation $\propto$ amplitude$^3$ & exponent 2.7--3.3\\
+chromaticity: exact vs perturbative & $10^{-5}$\\
+OCELOT benchmark & skipped (not installed)\\\bottomrule
+\end{tabular}
+\caption{Validation suite (\texttt{validation/}).}\label{tab:tests}
+\end{table}
+
+\subsection{Cross-validation of the three trackers}
+Fig.~\ref{fig:solvers} (left) shows the difference between solvers for the four test
+particles. Hill ODE minus matrix stays below $\kn{max_dx_hill}$\,m over all 14\,m,
+which is round-off level. Lorentz minus matrix reaches $\kn{max_dx_lorentz}$\,m, the
+genuine paraxial error. The right panel scans the amplitude. The relative deviation
+of the exact solution from linear optics scales as $x_0^{\kn{nonlinear_slope_relative}}$,
+so the absolute deviation scales as $x_0^3$, as the kinematic expansion predicts. It
+amounts to $\kn{nonlinear_rel_dev_at_1mm}$ at 1\,mm and $\kn{nonlinear_rel_dev_at_10mm}$
+at 10\,mm. For this lattice, linear optics is therefore accurate to better than
+$10^{-5}$ for any beam that fits in a realistic vacuum chamber. This is a quantitative
+answer to the question of when the paraxial approximation applies.
+
+\begin{figure}[htbp]\centering
+\includegraphics[width=0.92\textwidth]{fig08_solver_agreement.pdf}
+\caption{Left: absolute difference between solvers along $s$. Right: relative
+exit-position deviation from linear optics against amplitude.}\label{fig:solvers}
+\end{figure}
+
+\subsection{OCELOT benchmark}\label{sec:ocelot}
+\texttt{validation/ocelot\_comparison.py} builds the same cell in OCELOT~\cite{ocelot}
+and compares the one-cell $R$ matrix, $\beta_{x,y}(s)$, $\alpha_x(s)$ and $\mu$ for six
+strengths, from 0.3 to \SI{15}{m^{-2}}. The acceptance thresholds are $10^{-10}$ on the
+matrices and $10^{-4}$ on $\beta$, the latter limited by interpolation. OCELOT could
+not be installed in the environment where this report was produced. The comparison
+has therefore \emph{not been run}, and the corresponding tests are reported as skipped
+rather than passed. To complete it, run \texttt{pip install ocelot} followed by
+\texttt{python validation/ocelot\_comparison.py}. Until then, independent validation
+rests on the two in-house numerical integrators and the analytic thin-lens limits.
+
+%======================================================================
+\section{Limitations}\label{sec:limits}
+%======================================================================
+\begin{itemize}
+\item \textbf{Linear, uncoupled optics.} Sextupoles, octupoles, skew quadrupoles and
+magnet errors are not included, so there is no dynamic aperture, resonance or coupling
+physics.
+\item \textbf{Hard-edge magnets.} Fringe fields are omitted. A hard edge violates
+$\nabla\times\mathbf B=0$ at the magnet ends; real fringe fields add small focusing
+corrections and kinematic nonlinearity.
+\item \textbf{Paraxial approximation.} Quantified in Fig.~\ref{fig:solvers}: below
+$10^{-5}$ relative error at 10\,mm.
+\item \textbf{No dispersion or acceleration.} The FODO channel is straight, so the
+dispersion is zero. Momentum spread enters only through chromaticity. The energy is
+constant along the line.
+\item \textbf{No collective effects.} Space charge (the brief's stretch goal) is not
+included. This matters most at the low-energy end of Study B, where a sub-MeV proton
+beam would in practice be space-charge dominated, so those points are optics
+exercises only.
+\item \textbf{Illustrative parameters.} As the brief notes, the baseline is not a real
+machine design. At $\mu\approx9^\circ$ per cell it is far weaker than typical
+practice, which uses 60--$90^\circ$.
+\item \textbf{Non-symplectic ODE integrators.} The drift is negligible here
+($10^{-12}$), but long-term tracking would need a symplectic scheme.
+\end{itemize}
+
+%======================================================================
+\section{Conclusion and future work}
+%======================================================================
+The research question can now be answered quantitatively for a linear FODO channel:
+\begin{enumerate}
+\item \textbf{Stability} depends only on the lattice, through $|\Tr M_\text{cell}|<2$:
+strengths, lengths and spacing, with energy entering via $k=G/B\rho$. For the brief's
+geometry the stable range is $0<|k|<\kn{k_c}\,\mathrm{m^{-2}}$. At the baseline gradient
+this means stability above \kn{T_c}\,MeV for protons. The two-parameter stable region is
+a narrow necktie, so the F and D strengths must be balanced.
+\item \textbf{Confinement} is set by $\hat\beta$, which is smallest near
+$\mu\approx78^\circ$ per cell. The baseline's \kn{mu_x_deg}$^\circ$ gives a beam about
+twice as large as a $90^\circ$ lattice would. At fixed normalised emittance and weak
+focusing, the beam size is almost independent of energy.
+\item \textbf{Phase-space evolution} of a matched beam in a linear lattice preserves
+rms emittance exactly, to machine precision. A mismatched beam with momentum spread
+grows irreversibly to $B_\text{mag}\epsilon$. Nonlinear kinematics produce changes of
+order $10^{-7}$, scaling with amplitude as predicted.
+\end{enumerate}
+
+Natural extensions, in order of increasing effort:
+\begin{itemize}
+\item run the OCELOT benchmark (script ready);
+\item chromaticity correction with thin sextupoles and the resulting dynamic aperture;
+\item fringe-field models, with the Lorentz tracker as reference;
+\item the KV envelope equations with space-charge perveance, followed by the 2D
+particle-in-cell model outlined in the brief (charge deposition, FFT Poisson solve,
+field interpolation);
+\item dispersion and bends, extending the matrices to 3$\times$3 or 6$\times$6.
+\end{itemize}
+
+\begin{thebibliography}{99}\small
+\bibitem{courant} E.\,D.~Courant and H.\,S.~Snyder, ``Theory of the alternating-gradient synchrotron'', \emph{Ann.\ Phys.}\ \textbf{3}, 1--48 (1958).
+\bibitem{wiedemann} H.~Wiedemann, \emph{Particle Accelerator Physics}, 4th ed., Springer (2015).
+\bibitem{hillert} W.~Hillert, ``Transverse Linear Beam Dynamics'', CAS--CERN Accelerator School: Introduction to Accelerator Physics, \href{https://arxiv.org/abs/2107.02614}{arXiv:2107.02614} (2021).
+\bibitem{lee} S.\,Y.~Lee, \emph{Accelerator Physics}, 3rd ed., World Scientific (2012).
+\bibitem{wolski} A.~Wolski, \emph{Beam Dynamics in High Energy Particle Accelerators}, Imperial College Press (2014).
+\bibitem{sands} M.~Sands, ``A beta mismatch parameter'', SLAC-AP-85 (1991).
+\bibitem{ocelot} OCELOT collaboration, \url{https://github.com/ocelot-collab/ocelot}.
+\bibitem{at} Accelerator Toolbox, \url{https://atcollab.github.io/at/}.
+\bibitem{scipy} P.~Virtanen \emph{et al.}, ``SciPy 1.0'', \emph{Nature Methods} \textbf{17}, 261 (2020).
+\bibitem{hairer} E.~Hairer, S.\,P.~Nørsett, G.~Wanner, \emph{Solving Ordinary Differential Equations I}, Springer (1993).
+\end{thebibliography}
+
+\appendix
+\section{Core implementation}
+The three element functions of the brief (Stage~2) as implemented in
+\texttt{src/transfer\_matrices.py}, with docstrings omitted:
+\begin{lstlisting}[language=Python]
+def drift_matrix(L):
+    return np.array([[1.0, L], [0.0, 1.0]])
+
+def focusing_quad_matrix(k, L):          # k > 0
+    sk = np.sqrt(k); phi = sk * L
+    return np.array([[np.cos(phi), np.sin(phi) / sk],
+                     [-sk * np.sin(phi), np.cos(phi)]])
+
+def defocusing_quad_matrix(k, L):        # |k| > 0
+    sk = np.sqrt(k); phi = sk * L
+    return np.array([[np.cosh(phi), np.sinh(phi) / sk],
+                     [sk * np.sinh(phi), np.cosh(phi)]])
+
+def chain(matrices_in_beam_order):       # M = M_n ... M_2 M_1
+    M = None
+    for Mi in matrices_in_beam_order:
+        M = Mi.copy() if M is None else Mi @ M
+    return M
+\end{lstlisting}
+The right-hand side of the exact Lorentz-force tracker (scaled momenta
+$\hat{\mathbf p}=\mathbf p/p_0$, field $\mathbf B=G(y,x,0)$):
+\begin{lstlisting}[language=Python]
+def rhs(s, u):
+    x, y, px, py, pz = u.reshape(5, N)
+    Bx, By = G * y, G * x
+    inv = q_over_p0 / pz
+    return np.concatenate([px / pz, py / pz,
+                           inv * (-pz * By), inv * (pz * Bx),
+                           inv * (px * By - py * Bx)])
+\end{lstlisting}
+
+\section{Reproducing this report}
+\begin{lstlisting}
+pip install -r requirements.txt
+pytest                          # 55 passed, 4 skipped (OCELOT)
+python simulations/run_all.py   # figures, data, key_numbers.tex
+cd reports && pdflatex technical_report && pdflatex technical_report
+\end{lstlisting}
+
+\end{document}
